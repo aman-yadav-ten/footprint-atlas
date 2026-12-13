@@ -1,5 +1,3 @@
-"use strict";
-
 const form = document.getElementById("discovery-form");
 const emailInput = document.getElementById("email");
 const phoneInput = document.getElementById("phone");
@@ -32,16 +30,20 @@ fetch("/api/discovery-status")
   .then(describeSources)
   .catch(() => {});
 
-async function retryGitHubInBrowser(data, input) {
-  const check = data.checks.find(check => check.source === "GitHub");
-  if (!check || check.state === "checked") return;
-  const email = input.trim().toLowerCase();
-  const options = {
+function githubBrowserOptions() {
+  return {
     credentials: "omit",
     referrerPolicy: "no-referrer",
     headers: { Accept: "application/vnd.github+json" },
     signal: AbortSignal.timeout(10000)
   };
+}
+
+async function retryGitHubInBrowser(data, input) {
+  const check = data.checks.find(check => check.source === "GitHub");
+  if (!check || check.state === "checked") return;
+  const email = input.trim().toLowerCase();
+  const options = githubBrowserOptions();
   const query = new URLSearchParams({ q: '"' + email + '" in:email', per_page: "10" });
   try {
     const search = await fetch("https://api.github.com/search/users?" + query, options);
@@ -50,7 +52,7 @@ async function retryGitHubInBrowser(data, input) {
     if (!Array.isArray(indexed.items)) return;
     const handles = indexed.items
       .map(item => item?.login)
-      .filter(handle => typeof handle === "string" && /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(handle))
+      .filter(handle => typeof handle === "string" && HANDLE.test(handle))
       .slice(0, 10);
     const profiles = await Promise.allSettled(handles.map(async handle => {
       const response = await fetch("https://api.github.com/users/" + encodeURIComponent(handle), options);
@@ -79,6 +81,55 @@ async function retryGitHubInBrowser(data, input) {
   } catch {
     // Keep the source status returned by the Site when GitHub is unreachable.
   }
+}
+
+async function checkGitHubProfileLinks(data) {
+  const handles = new Map();
+  for (const match of data.matches) {
+    if (match.platform !== "GitHub") continue;
+    const account = publicProfile(match.url);
+    if (account?.platform !== "GitHub") continue;
+    const handle = new URL(account.url).pathname.slice(1);
+    if (HANDLE.test(handle)) handles.set(handle.toLowerCase(), handle);
+  }
+  if (!handles.size) return;
+
+  feedback("Checking links published on matched GitHub profiles…");
+  const options = githubBrowserOptions();
+  const candidates = [...handles.values()].slice(0, 3);
+  const linked = await Promise.allSettled(candidates.map(async handle => {
+    const response = await fetch("https://api.github.com/users/" + encodeURIComponent(handle) + "/social_accounts", options);
+    if (!response.ok) throw new Error("GitHub profile links unavailable");
+    const accounts = await response.json();
+    if (!Array.isArray(accounts)) throw new Error("Unexpected GitHub response");
+    return accounts.slice(0, 30).flatMap(account => {
+      const profile = publicProfile(account?.url);
+      if (!profile || profile.platform === "GitHub") return [];
+      return [{
+        ...profile,
+        label: "",
+        evidence: "Linked from a matched GitHub profile",
+        sourceUrl: "https://github.com/" + handle
+      }];
+    });
+  }));
+
+  const seen = new Set(data.matches.map(profileKey));
+  let completed = 0;
+  for (const result of linked) {
+    if (result.status !== "fulfilled") continue;
+    completed++;
+    for (const profile of result.value) {
+      const key = profileKey(profile);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      data.matches.push(profile);
+    }
+  }
+  data.checks.push({
+    source: "GitHub profile links",
+    state: completed === handles.size ? "checked" : completed ? "partial" : "unavailable"
+  });
 }
 
 function profileRow(match) {
@@ -234,6 +285,7 @@ form.addEventListener("submit", async event => {
       }
       await retryGitHubInBrowser(data, email);
     }
+    await checkGitHubProfileLinks(data);
     showResults(data, email, phoneInputValue);
     feedback("");
   } catch (error) {
