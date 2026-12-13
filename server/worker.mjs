@@ -23,7 +23,9 @@ async function upstream(url, options = {}) {
     if (response.status === 404 && options.method !== "POST") return null;
     if (!response.ok) {
       console.warn("Public lookup provider returned an error", host, response.status);
-      throw new Error(response.status === 429 ? "Rate limited" : "Unavailable");
+      const error = new Error(response.status === 429 ? "Rate limited" : "Unavailable");
+      error.status = response.status;
+      throw error;
     }
     return await response.json();
   } catch (error) {
@@ -160,38 +162,79 @@ async function searchTavily(token, options) {
   return data.results;
 }
 
+function indexMatches(entries, email, phone, platform) {
+  const matches = new Map();
+  for (const item of entries) {
+    const source = websiteUrl(item?.url);
+    const profile = publicProfile(source?.href);
+    if (!profile || (platform && profile.platform !== platform)) continue;
+
+    const texts = [item?.title, item?.content, item?.raw_content?.slice?.(0, 250000)];
+    const hostname = new URL(profile.url).hostname;
+    const exact = texts.some(text => containsContact(text, email, phone));
+    const national = phone && texts.some(text =>
+      typeof text === "string" && supportsNationalMatch(phone, hostname, text) && containsContact(text, "", phone, true)
+    );
+    if (!exact && !national) continue;
+
+    const evidence = email ? "Indexed email mention" : exact ? "Indexed phone mention" : "Indexed national-format phone mention";
+    matches.set(profileKey(profile), { ...profileMatch(profile, "", evidence), sourceUrl: source.href });
+  }
+  return [...matches.values()];
+}
+
+async function searchIndex(email, phone, token, platform = "") {
+  const route = platform && profileRoutes.find(([name]) => name === platform);
+  const entries = await searchTavily(token, {
+    query: '"' + (email || phoneSearchTerm(phone)) + '"',
+    exact_match: true,
+    max_results: route ? 6 : 20,
+    include_domains: route ? route[1] : searchableDomains,
+    ...(route ? { include_raw_content: "markdown" } : {})
+  });
+  return indexMatches(entries, email, phone, platform);
+}
+
 async function checkSearch(email, phone, token) {
-  const contacts = [email, phone].filter(Boolean);
-  const searches = await Promise.allSettled(contacts.map(async contact => {
-    const isEmail = contact === email;
-    const entries = await searchTavily(token, {
-      query: '"' + (isEmail ? contact : phoneSearchTerm(contact)) + '"',
-      exact_match: true,
-      max_results: 20,
-      include_domains: searchableDomains
-    });
-    const matches = [];
-    for (const item of entries) {
-      const profile = publicProfile(item?.url);
-      const texts = [item?.title, item?.content];
-      if (!profile) continue;
-      const evidenceEmail = isEmail ? contact : "";
-      const evidencePhone = isEmail ? "" : contact;
-      const hostname = new URL(profile.url).hostname;
-      const exact = texts.some(text => containsContact(text, evidenceEmail, evidencePhone));
-      const national = !isEmail && texts.some(text =>
-        typeof text === "string" && supportsNationalMatch(contact, hostname, text) && containsContact(text, "", contact, true)
-      );
-      if (exact || national) {
-        const evidence = isEmail ? "Indexed email mention" : exact ? "Indexed phone mention" : "Indexed national-format phone mention";
-        matches.push(profileMatch(profile, "", evidence));
-      }
-    }
-    return matches;
-  }));
+  const jobs = [];
+  if (email) jobs.push(searchIndex(email, "", token));
+  if (phone) jobs.push(searchIndex("", phone, token));
+  const searches = await Promise.allSettled(jobs);
   const matches = searches.flatMap(search => search.status === "fulfilled" ? search.value : []);
   const completed = searches.filter(search => search.status === "fulfilled").length;
   return { source: "Public web index", matches, state: completed === searches.length ? "checked" : completed ? "partial" : "unavailable" };
+}
+
+async function checkFocusedPlatforms(email, phone, selected, token) {
+  const jobs = selected.flatMap(platform => [
+    ...(email ? [{ platform, email, phone: "" }] : []),
+    ...(phone ? [{ platform, email: "", phone }] : [])
+  ]);
+  const totals = new Map(selected.map(platform => [platform, { completed: 0, matched: false }]));
+  const matches = new Map();
+  for (let offset = 0; offset < jobs.length; offset += 4) {
+    const batch = jobs.slice(offset, offset + 4);
+    const results = await Promise.allSettled(batch.map(job =>
+      searchIndex(job.email, job.phone, token, job.platform)
+    ));
+    for (const [index, result] of results.entries()) {
+      if (result.status !== "fulfilled") continue;
+      const report = totals.get(batch[index].platform);
+      report.completed++;
+      report.matched ||= result.value.length > 0;
+      for (const match of result.value) {
+        const key = profileKey(match);
+        if (!matches.has(key)) matches.set(key, match);
+      }
+    }
+    if (results.some(result => result.status === "rejected" && [401, 403, 429, 432, 433, 434].includes(result.reason?.status))) break;
+  }
+  const expected = Number(Boolean(email)) + Number(Boolean(phone));
+  const checks = [...totals].map(([source, { completed, matched }]) => ({
+    source,
+    state: completed === 0 ? "unavailable" : completed < expected ? "partial" : matched ? "found" : "no match"
+  }));
+  return { matches: [...matches.values()], checks };
 }
 
 const websiteSource = "Public website links";
@@ -294,6 +337,10 @@ async function readGovernmentPage(url, domain) {
   return null;
 }
 
+function isSocialDirectory(url) {
+  return /\/(?:social[-_]?media|follow[-_]?us|connect)(?:[./]|$)/i.test(url.pathname);
+}
+
 function websiteProfiles(pages, domain, contact) {
   const brand = domain.split(".")[0].replace(/[^a-z0-9]/gi, "").toLowerCase();
   const results = new Map();
@@ -303,9 +350,10 @@ function websiteProfiles(pages, domain, contact) {
       if (!profile || (profile.platform === "LinkedIn" && /^\/in\//i.test(link.pathname))) continue;
       const handle = new URL(profile.url).pathname.split("/").filter(Boolean).at(-1) || "";
       const slug = handle.replace(/^@|^%40/i, "").replace(/[^a-z0-9]/gi, "").toLowerCase();
-      const rank = slug === brand ? 3 : slug.startsWith(brand) ? 2 : 0;
-      const isDirectory = /social[-_]?media|follow[-_]?us|connect/i.test(page.pathname);
-      if (isDirectory && !rank) continue;
+      const isDirectory = isSocialDirectory(page);
+      const related = slug.includes(brand);
+      const rank = (slug === brand ? 4 : related ? 2 : 0) + Number(isDirectory);
+      if (isDirectory && !related) continue;
       if ((results.get(profile.platform)?.rank ?? -1) >= rank) continue;
       results.set(profile.platform, {
         rank,
@@ -367,7 +415,7 @@ async function websiteLinksForContact(email, phone, token) {
   const liveContact = await readGovernmentPage(contact.page, domain);
   if (liveContact) pages.push(liveContact);
   const directories = pages.flatMap(page => page.links).filter(link =>
-    onDomain(link.hostname, domain) && /\/(?:social[-_]?media|follow[-_]?us|connect)(?:\/|$)/i.test(link.pathname)
+    onDomain(link.hostname, domain) && isSocialDirectory(link)
   );
   for (const directory of [...new Map(directories.map(url => [url.href, url])).values()].slice(0, 1)) {
     const liveDirectory = await readGovernmentPage(directory, domain);
@@ -407,10 +455,10 @@ async function checkWebsiteLinks(email, phone, token) {
   };
 }
 
-async function discover(request, env) {
-  if (request.method !== "POST") return json({ error: "Use POST." }, 405);
+async function searchInput(request) {
+  if (request.method !== "POST") return { error: json({ error: "Use POST." }, 405) };
   const origin = request.headers.get("Origin");
-  if (origin && origin !== new URL(request.url).origin) return json({ error: "Origin not allowed." }, 403);
+  if (origin && origin !== new URL(request.url).origin) return { error: json({ error: "Origin not allowed." }, 403) };
 
   let payload;
   try {
@@ -419,13 +467,20 @@ async function discover(request, env) {
     if (body.length > 1024) throw new Error();
     payload = JSON.parse(body);
   } catch {
-    return json({ error: "Invalid lookup request." }, 400);
+    return { error: json({ error: "Invalid lookup request." }, 400) };
   }
   const email = typeof payload?.email === "string" ? payload.email.trim().toLowerCase() : "";
   const phone = typeof payload?.phone === "string" ? payload.phone.trim() : "";
-  if (!email && !phone) return json({ error: "Enter an email or phone number." }, 400);
-  if (email && (email.length > 254 || !EMAIL.test(email))) return json({ error: "Enter a valid email address." }, 400);
-  if (phone && !PHONE.test(phone)) return json({ error: "Use an international phone number beginning with +." }, 400);
+  if (!email && !phone) return { error: json({ error: "Enter an email or phone number." }, 400) };
+  if (email && (email.length > 254 || !EMAIL.test(email))) return { error: json({ error: "Enter a valid email address." }, 400) };
+  if (phone && !PHONE.test(phone)) return { error: json({ error: "Use an international phone number beginning with +." }, 400) };
+
+  return { email, phone, platforms: payload?.platforms };
+}
+
+async function discover(request, env) {
+  const { email, phone, error } = await searchInput(request);
+  if (error) return error;
 
   const jobs = [];
   if (email) jobs.push(
@@ -469,10 +524,23 @@ async function discover(request, env) {
   });
 }
 
+async function discoverPlatforms(request, env) {
+  const { email, phone, platforms, error } = await searchInput(request);
+  if (error) return error;
+  if (!Array.isArray(platforms) || !platforms.length ||
+      platforms.length > focusedPlatforms.length ||
+      !platforms.every(platform => focusedPlatforms.includes(platform))) {
+    return json({ error: "Choose supported platforms to search." }, 400);
+  }
+  if (!env.TAVILY_API_KEY) return json({ error: "The public web index is unavailable." }, 503);
+  return json(await checkFocusedPlatforms(email, phone, [...new Set(platforms)], env.TAVILY_API_KEY));
+}
+
 export default {
   async fetch(request, env = {}) {
     const path = new URL(request.url).pathname;
     if (path === "/api/discover") return discover(request, env);
+    if (path === "/api/discover/platforms") return discoverPlatforms(request, env);
     if (path === "/api/discovery-status" && request.method === "GET") {
       return json({ webSearch: Boolean(env.TAVILY_API_KEY) });
     }

@@ -132,6 +132,49 @@ async function checkGitHubProfileLinks(data) {
   });
 }
 
+async function checkRemainingPlatforms(data, email, phone) {
+  const found = new Set(data.matches.map(match => match.platform));
+  const missing = focusedPlatforms.filter(platform => !found.has(platform));
+  const webIndex = data.checks.find(check => check.source === "Public web index");
+  if (!missing.length) return;
+
+  const unavailable = missing.map(source => ({ source, state: "unavailable" }));
+  if (!webIndex || !["checked", "partial"].includes(webIndex.state)) {
+    data.platformChecks = unavailable;
+    return;
+  }
+
+  feedback("Checking individual social platforms for public matches…");
+  try {
+    const response = await fetch("/api/discover/platforms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, phone, platforms: missing }),
+      signal: AbortSignal.timeout(23000)
+    });
+    if (!response.ok) throw new Error("Platform search unavailable");
+    const result = await response.json();
+    const seen = new Set(data.matches.map(profileKey));
+    for (const match of result.matches) {
+      const key = profileKey(match);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      data.matches.push(match);
+    }
+    data.platformChecks = result.checks;
+  } catch {
+    data.platformChecks = unavailable;
+  }
+
+  if (!data.webSearchPlatforms?.length) {
+    const unchecked = new Set(data.platformChecks
+      .filter(check => check.state === "partial" || check.state === "unavailable")
+      .map(check => check.source));
+    data.webSearchPlatforms = profileRoutes.filter(([platform]) => unchecked.has(platform))
+      .map(([platform, domains]) => ({ platform, domain: domains[0] }));
+  }
+}
+
 function profileRow(match) {
   let url;
   try {
@@ -236,6 +279,15 @@ function showResults(data, email, phone) {
     checks.append(node("li", source + " · " + (states[state] || "Unavailable")));
   }
   results.replaceChildren(node("h2", heading), checks, ...profiles);
+  if (data.platformChecks?.length) {
+    const platformChecks = node("ul", undefined, "source-checks");
+    platformChecks.setAttribute("aria-label", "Dedicated platform searches");
+    const labels = { found: "Match found", "no match": "No public match", partial: "Partially checked", unavailable: "Unavailable" };
+    for (const { source, state } of data.platformChecks) {
+      platformChecks.append(node("li", source + " · " + labels[state]));
+    }
+    checks.after(platformChecks);
+  }
   if (count === 0 && checked) {
     results.append(node("p", "A match needs public evidence that connects the email or phone number to a profile.", "source-note"));
   }
@@ -287,6 +339,8 @@ form.addEventListener("submit", async event => {
     }
     await checkGitHubProfileLinks(data);
     showResults(data, email, phoneInputValue);
+    await checkRemainingPlatforms(data, email, phone);
+    if (data.platformChecks) showResults(data, email, phoneInputValue);
     feedback("");
   } catch (error) {
     const message = error.name === "TimeoutError" || error.name === "TypeError"

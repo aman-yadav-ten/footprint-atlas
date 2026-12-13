@@ -3,8 +3,8 @@
 const HANDLE = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i;
 const profileRoutes = [
   ["Instagram", ["instagram.com"], /^\/[\w.]+\/?$/i, ["accounts", "about", "explore", "direct", "reels", "stories"]],
-  ["Spotify", ["open.spotify.com"], /^\/user\/[^/]+\/?$/],
-  ["Facebook", ["facebook.com"], /^\/(?:[\w.]+|people\/[^/]+\/\d+)\/?$/i, ["groups", "events", "watch", "share", "login", "marketplace", "reel", "home.php"]],
+  ["Spotify", ["open.spotify.com"], /^\/(?:user|artist)\/[^/]+\/?$/],
+  ["Facebook", ["facebook.com"], /^\/(?:[\w.]+|people\/[^/]+\/\d+)(?:\/about(?:_contact_and_basic_info)?)?\/?$/i, ["groups", "events", "watch", "share", "login", "marketplace", "reel", "home.php"]],
   ["X (Twitter)", ["x.com", "twitter.com"], /^\/\w{1,15}\/?$/i, ["home", "explore", "search", "settings", "notifications", "messages", "login", "intent", "i"]],
   ["TikTok", ["tiktok.com"], /^\/@[\w.]+\/?$/],
   ["Snapchat", ["snapchat.com"], /^\/(?:add\/|@|%40)[\w.-]+\/?$/i],
@@ -27,6 +27,8 @@ const profileRoutes = [
   ["Dribbble", ["dribbble.com"], /^\/[\w.-]+\/?$/i, ["shots", "stories", "jobs", "search", "designers", "hire", "discover", "signup", "session"]]
 ];
 
+const focusedPlatforms = ["LinkedIn", "Instagram", "Facebook", "Spotify", "Snapchat", "X (Twitter)"];
+
 function publicProfile(value) {
   if (typeof value !== "string" || value.length > 2048) return null;
   try {
@@ -42,7 +44,9 @@ function publicProfile(value) {
       else url.search = "";
       url.hash = "";
       url.pathname = url.pathname.replace(/\/$/, "");
-      if (platform === "LinkedIn") url.pathname = url.pathname.replace(/\/about$/i, "");
+      if (platform === "LinkedIn" || platform === "Facebook") {
+        url.pathname = url.pathname.replace(/\/about(?:_contact_and_basic_info)?$/i, "");
+      }
       return { platform, url: url.href };
     }
   } catch {
