@@ -53,3 +53,10 @@ input::placeholder { color: #97a2c4; }
   .card { padding: 17px; }
   .fields { grid-template-columns: 1fr; }
 }
+.web-search { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+.web-search h3 { font-size: 1.1rem; margin-bottom: 4px; }
+.web-search-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 12px; }
+.web-search-controls select { min-height: 42px; width: 100%; padding: 7px 10px; font: inherit; color: var(--ink); background: #0f1326; border: 1px solid #485372; border-radius: 9px; }
+.web-search-link { display: inline-flex; align-items: center; min-height: 42px; padding: 7px 12px; color: var(--accent); border: 1px solid #485372; border-radius: 9px; text-underline-offset: 3px; }
+.web-search-link:hover { background: #25213d; }
+@media (max-width: 450px) { .web-search-controls > div { width: 100%; } }

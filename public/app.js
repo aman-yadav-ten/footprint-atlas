@@ -23,7 +23,7 @@ function feedback(message, error = false) {
 function describeSources({ webSearch } = {}) {
   sources.textContent = webSearch
     ? "GitHub and Gravatar check email matches. Brave searches indexed profiles for either identifier."
-    : "Email checks GitHub and Gravatar. Phone and broader platform coverage need a Brave Search API key.";
+    : "Email checks GitHub and Gravatar. You can open a Google search for any supported platform using either field.";
 }
 
 describeSources();
@@ -104,22 +104,73 @@ function profileRow(match) {
   return profile;
 }
 
-function showResults(data) {
+function webSearchLinks(platforms, email, phone) {
+  const panel = node("section", undefined, "web-search");
+  panel.setAttribute("aria-labelledby", "web-search-heading");
+  const title = node("h3", "Search on Google");
+  title.id = "web-search-heading";
+  const description = node("p", "Choose a platform. Opening a search sends the selected email or phone number to Google in a new tab.");
+  const controls = node("div", undefined, "web-search-controls");
+  const field = node("div");
+  const label = node("label", "Platform");
+  label.htmlFor = "web-search-platform";
+  const select = node("select");
+  select.id = "web-search-platform";
+  const all = node("option", "All public websites");
+  all.value = "";
+  select.append(all);
+  for (const { platform, domain } of platforms) {
+    const option = node("option", platform);
+    option.value = domain;
+    select.append(option);
+  }
+  field.append(label, select);
+  controls.append(field);
+
+  const links = [];
+  for (const [value, type] of [[email, "email"], [phone, "phone number"]]) {
+    if (!value) continue;
+    const label = type === "email" ? "Search email" : "Search phone";
+    const link = node("a", label, "web-search-link");
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    links.push({ value, link });
+    controls.append(link);
+  }
+
+  function setSearchLinks() {
+    for (const { value, link } of links) {
+      const url = new URL("https://www.google.com/search");
+      const filter = select.value ? " site:" + select.value : "";
+      url.searchParams.set("q", '"' + value + '"' + filter);
+      link.href = url.href;
+    }
+  }
+  select.addEventListener("change", setSearchLinks);
+  setSearchLinks();
+  panel.append(title, description, controls);
+  return panel;
+}
+
+function showResults(data, email, phone) {
   const profiles = data.matches.map(profileRow).filter(Boolean);
   const checked = data.checks.some(check => check.state === "checked" || check.state === "partial");
   const count = profiles.length;
   const heading = count
     ? count + (count === 1 ? " profile found" : " profiles found")
-    : checked ? "No matches in the sources checked" : "No source completed the search";
+    : checked ? "No matches in the sources checked" : "No automatic results";
   const checks = node("ul", undefined, "source-checks");
   checks.setAttribute("aria-label", "Search sources");
-  const states = { checked: "Checked", partial: "Partially checked", unavailable: "Unavailable", "not configured": "Key required" };
+  const states = { checked: "Checked", partial: "Partially checked", unavailable: "Unavailable", "not configured": "Manual search available" };
   for (const { source, state } of data.checks) {
     checks.append(node("li", source + " · " + (states[state] || "Unavailable")));
   }
   results.replaceChildren(node("h2", heading), checks, ...profiles);
   if (data.matches.some(match => match.evidence.startsWith("Indexed"))) {
     results.append(node("p", "An indexed mention is a lead to review. It does not verify who owns the profile.", "source-note"));
+  }
+  if (data.webSearchPlatforms?.length) {
+    results.append(webSearchLinks(data.webSearchPlatforms, email, phone));
   }
   results.hidden = false;
 }
@@ -161,7 +212,7 @@ form.addEventListener("submit", async event => {
       }
       await retryGitHubInBrowser(data, email);
     }
-    showResults(data);
+    showResults(data, email, phoneInputValue);
     feedback("");
   } catch (error) {
     const message = error.name === "TimeoutError" || error.name === "TypeError"

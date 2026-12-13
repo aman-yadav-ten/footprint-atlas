@@ -243,7 +243,10 @@ async function discover(request, env) {
   }
   return json({
     matches: [...matches.values()],
-    checks: checks.map(({ source, state }) => ({ source, state }))
+    checks: checks.map(({ source, state }) => ({ source, state })),
+    webSearchPlatforms: checks.some(check => check.source === "Public web index" && check.state !== "checked")
+      ? profileRoutes.map(([platform, domains]) => ({ platform, domain: domains[0] }))
+      : []
   });
 }
 
