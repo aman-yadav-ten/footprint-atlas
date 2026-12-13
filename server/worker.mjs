@@ -147,55 +147,40 @@ function containsContact(text, email, phone) {
 }
 
 async function checkSearch(email, phone, token) {
-  const queries = [];
-  for (const contact of [email, phone].filter(Boolean)) {
-    const prefix = '"' + contact + '" (';
-    let sites = [];
-    for (const domain of searchableDomains) {
-      const filter = "site:" + domain;
-      if (prefix.length + sites.join(" OR ").length + filter.length + 5 > 600) {
-        queries.push({ contact, q: prefix + sites.join(" OR ") + ")" });
-        sites = [];
-      }
-      sites.push(filter);
-    }
-    if (sites.length) queries.push({ contact, q: prefix + sites.join(" OR ") + ")" });
-  }
-  const results = await Promise.allSettled(queries.map(({ q }) =>
-    upstream("https://api.search.brave.com/res/v1/web/search", {
+  const contacts = [email, phone].filter(Boolean);
+  const searches = await Promise.allSettled(contacts.map(async contact => {
+    const data = await upstream("https://api.tavily.com/search", {
       method: "POST",
       headers: {
-        "Accept": "application/json",
+        "Authorization": "Bearer " + token,
         "Content-Type": "application/json",
-        "X-Subscription-Token": token
+        "Accept": "application/json"
       },
       body: JSON.stringify({
-        q,
-        country: "ALL",
-        count: 20,
-        text_decorations: false,
-        extra_snippets: true
+        query: '"' + contact + '"',
+        exact_match: true,
+        search_depth: "basic",
+        auto_parameters: false,
+        max_results: 20,
+        include_domains: searchableDomains
       })
-    })
-  ));
-  const matches = [];
-  for (let index = 0; index < results.length; index++) {
-    const check = results[index];
-    if (check.status === "rejected") continue;
-    const { contact } = queries[index];
-    const entries = check.value?.web?.results;
-    if (!Array.isArray(entries)) continue;
-    for (const item of entries) {
+    });
+    if (!Array.isArray(data?.results)) throw new Error("Unexpected search response");
+
+    const isEmail = contact === email;
+    const matches = [];
+    for (const item of data.results) {
       const profile = publicProfile(item?.url);
-      const snippets = [item?.title, item?.description, ...(Array.isArray(item?.extra_snippets) ? item.extra_snippets : [])];
-      const isEmail = contact === email;
-      if (profile && snippets.some(text => containsContact(text, isEmail ? contact : "", isEmail ? "" : contact))) {
+      const texts = [item?.title, item?.content];
+      if (profile && texts.some(text => containsContact(text, isEmail ? contact : "", isEmail ? "" : contact))) {
         matches.push(profileMatch(profile, "", isEmail ? "Indexed email mention" : "Indexed phone mention"));
       }
     }
-  }
-  const failures = results.filter(result => result.status === "rejected").length;
-  return { source: "Public web index", matches, state: failures === results.length ? "unavailable" : failures ? "partial" : "checked" };
+    return matches;
+  }));
+  const matches = searches.flatMap(search => search.status === "fulfilled" ? search.value : []);
+  const completed = searches.filter(search => search.status === "fulfilled").length;
+  return { source: "Public web index", matches, state: completed === searches.length ? "checked" : completed ? "partial" : "unavailable" };
 }
 
 async function discover(request, env) {
@@ -220,8 +205,8 @@ async function discover(request, env) {
 
   const jobs = [];
   if (email) jobs.push(["GitHub", checkGitHub(email)], ["Gravatar", checkGravatar(email)]);
-  if (env.BRAVE_SEARCH_API_KEY) {
-    jobs.push(["Public web index", checkSearch(email, phone, env.BRAVE_SEARCH_API_KEY)]);
+  if (env.TAVILY_API_KEY) {
+    jobs.push(["Public web index", checkSearch(email, phone, env.TAVILY_API_KEY)]);
   }
   const checks = await Promise.all(jobs.map(async ([source, promise]) => {
     try {
@@ -230,7 +215,7 @@ async function discover(request, env) {
       return { source, matches: [], state: "unavailable" };
     }
   }));
-  if (!env.BRAVE_SEARCH_API_KEY) {
+  if (!env.TAVILY_API_KEY) {
     checks.push({ source: "Public web index", matches: [], state: "not configured" });
   }
 
@@ -255,7 +240,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/api/discover") return discover(request, env);
     if (path === "/api/discovery-status" && request.method === "GET") {
-      return json({ webSearch: Boolean(env.BRAVE_SEARCH_API_KEY) });
+      return json({ webSearch: Boolean(env.TAVILY_API_KEY) });
     }
     const asset = assets.get(path === "/index.html" ? "/" : path);
     if (!asset || !["GET", "HEAD"].includes(request.method)) return new Response("Not found", { status: 404 });

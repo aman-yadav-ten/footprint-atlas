@@ -22,7 +22,7 @@ function feedback(message, error = false) {
 
 function describeSources({ webSearch } = {}) {
   sources.textContent = webSearch
-    ? "GitHub and Gravatar check email matches. Brave searches indexed profiles for either identifier."
+    ? "GitHub and Gravatar check email matches. Tavily searches publicly indexed pages for either identifier."
     : "Email checks GitHub and Gravatar. You can open a Google search for any supported platform using either field.";
 }
 
