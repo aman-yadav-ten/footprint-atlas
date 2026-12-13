@@ -230,7 +230,7 @@ async function discover(request, env) {
       return { source, matches: [], state: "unavailable" };
     }
   }));
-  if (phone && !env.BRAVE_SEARCH_API_KEY) {
+  if (!env.BRAVE_SEARCH_API_KEY) {
     checks.push({ source: "Public web index", matches: [], state: "not configured" });
   }
 
@@ -262,7 +262,7 @@ export default {
         "Cache-Control": "no-cache",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+        "Content-Security-Policy": "default-src 'self'; connect-src 'self' https://api.github.com; object-src 'none'; base-uri 'none'; form-action 'self'"
       }
     });
   }

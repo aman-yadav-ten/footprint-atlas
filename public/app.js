@@ -32,6 +32,55 @@ fetch("/api/discovery-status")
   .then(describeSources)
   .catch(() => {});
 
+async function retryGitHubInBrowser(data, input) {
+  const check = data.checks.find(check => check.source === "GitHub");
+  if (!check || check.state === "checked") return;
+  const email = input.trim().toLowerCase();
+  const options = {
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    headers: { Accept: "application/vnd.github+json" },
+    signal: AbortSignal.timeout(10000)
+  };
+  const query = new URLSearchParams({ q: '"' + email + '" in:email', per_page: "10" });
+  try {
+    const search = await fetch("https://api.github.com/search/users?" + query, options);
+    if (!search.ok) return;
+    const indexed = await search.json();
+    if (!Array.isArray(indexed.items)) return;
+    const handles = indexed.items
+      .map(item => item?.login)
+      .filter(handle => typeof handle === "string" && /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(handle))
+      .slice(0, 10);
+    const profiles = await Promise.allSettled(handles.map(async handle => {
+      const response = await fetch("https://api.github.com/users/" + encodeURIComponent(handle), options);
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error("GitHub profile unavailable");
+      const profile = await response.json();
+      if (profile.login?.toLowerCase() !== handle.toLowerCase() || profile.email?.toLowerCase() !== email) return null;
+      return {
+        platform: "GitHub",
+        url: "https://github.com/" + handle,
+        label: profile.name || handle,
+        evidence: "Public GitHub profile email"
+      };
+    }));
+    const knownUrls = new Set(data.matches.map(match => match.url.toLowerCase().replace(/\/$/, "")));
+    for (const result of profiles) {
+      if (result.status !== "fulfilled" || !result.value) continue;
+      const match = result.value;
+      const key = match.url.toLowerCase();
+      if (!knownUrls.has(key)) data.matches.push(match);
+      knownUrls.add(key);
+    }
+    check.state = indexed.incomplete_results || indexed.total_count > handles.length || profiles.some(result => result.status === "rejected")
+      ? "partial"
+      : "checked";
+  } catch {
+    // Keep the source status returned by the Site when GitHub is unreachable.
+  }
+}
+
 function profileRow(match) {
   let url;
   try {
@@ -106,6 +155,12 @@ form.addEventListener("submit", async event => {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "The lookup is temporarily unavailable.");
+    if (email) {
+      if (data.checks.some(check => check.source === "GitHub" && check.state !== "checked")) {
+        feedback("Retrying GitHub from your browser…");
+      }
+      await retryGitHubInBrowser(data, email);
+    }
     showResults(data);
     feedback("");
   } catch (error) {
