@@ -115,6 +115,30 @@ async function checkGitHub(email) {
   return { source: "GitHub", matches, state: partial ? "partial" : "checked" };
 }
 
+async function checkGitHubCommits(email) {
+  const headers = { "Accept": "application/vnd.github+json", "User-Agent": "Footprint-Atlas" };
+  const params = new URLSearchParams({ q: "author-email:" + email, per_page: "20" });
+  const data = await upstream("https://api.github.com/search/commits?" + params, { headers });
+  if (!Array.isArray(data?.items)) throw new Error("Unexpected GitHub commit search response");
+
+  const matches = new Map();
+  for (const item of data.items) {
+    if (item?.repository?.private !== false || item.commit?.author?.email?.toLowerCase() !== email) continue;
+    const author = item.author;
+    if (author?.type !== "User" || !HANDLE.test(author.login || "")) continue;
+    const source = websiteUrl(item.html_url);
+    if (source?.hostname !== "github.com" || !/^\/[^/]+\/[^/]+\/commit\/[a-f0-9]{40}$/i.test(source.pathname)) continue;
+    const login = author.login;
+    const profile = publicProfile("https://github.com/" + login);
+    if (!profile || matches.has(login.toLowerCase())) continue;
+    matches.set(login.toLowerCase(), {
+      ...profileMatch(profile, login, "Public GitHub commit author email"),
+      sourceUrl: source.href
+    });
+  }
+  return { source: "GitHub public commits", matches: [...matches.values()], state: data.incomplete_results ? "partial" : "checked" };
+}
+
 async function checkGravatar(email) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(email)));
   const hash = Array.from(digest, value => value.toString(16).padStart(2, "0")).join("");
@@ -134,6 +158,27 @@ async function checkGravatar(email) {
   return { source: "Gravatar", matches, state: "checked" };
 }
 
+function nationalPhone(phone) {
+  if (/^\+1\d{10}$/.test(phone)) return phone.slice(2);
+  if (/^\+91[6-9]\d{9}$/.test(phone)) return phone.slice(3);
+  return "";
+}
+
+function phoneSearchTerm(phone) {
+  const domestic = nationalPhone(phone);
+  if (domestic && phone.startsWith("+1")) {
+    return domestic.slice(0, 3) + "-" + domestic.slice(3, 6) + "-" + domestic.slice(6);
+  }
+  return domestic || phone;
+}
+
+function supportsNationalMatch(phone, hostname, text) {
+  if (phone.startsWith("+91")) {
+    return hostname.endsWith(".in") || /\b(?:India|New Delhi|Mumbai|Bengaluru|Hyderabad|Chennai|Kolkata)\b/i.test(text);
+  }
+  return phone.startsWith("+1");
+}
+
 function containsContact(text, email, phone, allowNationalNumber = false) {
   if (typeof text !== "string") return false;
   if (email) {
@@ -143,7 +188,7 @@ function containsContact(text, email, phone, allowNationalNumber = false) {
   if (phone) {
     const numbers = text.match(/(?<!\d)\+?\d(?:[ .()\u00a0-]*\d){7,14}(?!\d)/g) || [];
     const full = phone.slice(1);
-    const local = allowNationalNumber && /^1\d{10}$/.test(full) ? full.slice(1) : "";
+    const local = allowNationalNumber ? nationalPhone(phone) : "";
     return numbers.some(number => {
       const digits = number.replace(/\D/g, "");
       return digits === full || (local && digits === local);
@@ -169,20 +214,28 @@ async function searchTavily(token, options) {
 async function checkSearch(email, phone, token) {
   const contacts = [email, phone].filter(Boolean);
   const searches = await Promise.allSettled(contacts.map(async contact => {
+    const isEmail = contact === email;
     const entries = await searchTavily(token, {
-      query: '"' + contact + '"',
+      query: '"' + (isEmail ? contact : phoneSearchTerm(contact)) + '"',
       exact_match: true,
       max_results: 20,
       include_domains: searchableDomains
     });
-
-    const isEmail = contact === email;
     const matches = [];
     for (const item of entries) {
       const profile = publicProfile(item?.url);
       const texts = [item?.title, item?.content];
-      if (profile && texts.some(text => containsContact(text, isEmail ? contact : "", isEmail ? "" : contact))) {
-        matches.push(profileMatch(profile, "", isEmail ? "Indexed email mention" : "Indexed phone mention"));
+      if (!profile) continue;
+      const evidenceEmail = isEmail ? contact : "";
+      const evidencePhone = isEmail ? "" : contact;
+      const hostname = new URL(profile.url).hostname;
+      const exact = texts.some(text => containsContact(text, evidenceEmail, evidencePhone));
+      const national = !isEmail && texts.some(text =>
+        typeof text === "string" && supportsNationalMatch(contact, hostname, text) && containsContact(text, "", contact, true)
+      );
+      if (exact || national) {
+        const evidence = isEmail ? "Indexed email mention" : exact ? "Indexed phone mention" : "Indexed national-format phone mention";
+        matches.push(profileMatch(profile, "", evidence));
       }
     }
     return matches;
@@ -192,7 +245,7 @@ async function checkSearch(email, phone, token) {
   return { source: "Public web index", matches, state: completed === searches.length ? "checked" : completed ? "partial" : "unavailable" };
 }
 
-const websiteSource = "Organization website links";
+const websiteSource = "Public website links";
 
 function websiteUrl(value, base) {
   if (typeof value !== "string" || value.length > 2048) return null;
@@ -227,7 +280,8 @@ function contactPage(entries, domain, email, phone) {
     const contactPath = /\/(?:contact(?:-us)?|about(?:-us)?|headquarters|help)(?:[/-]|$)/i.test(page.pathname);
     if (!domain && !officialDomain && !contactPath) continue;
     const excerpt = [item?.title, item?.content, item?.raw_content].filter(Boolean).join(" ").slice(0, 600000);
-    if (!containsContact(excerpt, email, phone, officialDomain || contactPath)) continue;
+    const matchNational = (officialDomain || contactPath) && supportsNationalMatch(phone, page.hostname, excerpt);
+    if (!containsContact(excerpt, email, phone, matchNational)) continue;
     candidates.push({ page, markdown: item.raw_content || "", rank: (officialDomain ? 2 : 0) + (contactPath ? 1 : 0) });
   }
   return candidates.sort((a, b) => b.rank - a.rank)[0];
@@ -317,20 +371,47 @@ function websiteProfiles(pages, domain, contact) {
   return [...results.values()].map(result => result.match);
 }
 
+function personalPageProfiles(items, email, phone) {
+  const matches = new Map();
+  for (const item of items) {
+    const page = websiteUrl(item?.url);
+    if (!page || searchableDomains.some(host => onDomain(page.hostname, host))) continue;
+    if (!/^\/(?:about(?:-me)?|contact(?:-me)?|bio|portfolio|home)?(?:\.html)?\/?$/i.test(page.pathname)) continue;
+    if (typeof item.raw_content !== "string") continue;
+
+    const lines = item.raw_content.slice(0, 250000).split(/\r?\n/);
+    for (const [index, line] of lines.entries()) {
+      const context = lines.slice(Math.max(0, index - 2), index + 4).join("\n");
+      const matchLocal = supportsNationalMatch(phone, page.hostname, context);
+      if (!containsContact(line, email, phone, matchLocal)) continue;
+      for (const link of publishedLinks(context, page)) {
+        const profile = publicProfile(link.href);
+        if (!profile || matches.has(profile.url)) continue;
+        matches.set(profile.url, {
+          ...profileMatch(profile, "", "Public page links this profile near the contact detail"),
+          sourceUrl: page.href
+        });
+      }
+    }
+  }
+  return [...matches.values()];
+}
+
 async function websiteLinksForContact(email, phone, token) {
-  const emailDomain = email && organizationDomain(email.split("@").at(-1));
-  if (emailDomain && /^(?:gmail|googlemail|outlook|hotmail|live|yahoo|icloud|aol|proton|protonmail|gmx|mail|yandex|qq|zoho|fastmail)\./i.test(emailDomain)) return [];
-  const domestic = /^\+1(\d{3})(\d{3})(\d{4})$/.exec(phone);
-  const phrase = email || (domestic ? domestic.slice(1).join("-") : phone);
+  const mailDomain = email && organizationDomain(email.split("@").at(-1));
+  const consumerEmail = /^(?:gmail|googlemail|outlook|hotmail|live|yahoo|icloud|aol|proton|protonmail|gmx|mail|yandex|qq|zoho|fastmail|me)\./i.test(mailDomain);
+  const emailDomain = consumerEmail ? "" : mailDomain;
+  const phrase = email || phoneSearchTerm(phone);
   const initial = await searchTavily(token, {
-    query: '"' + phrase + '" contact',
+    query: '"' + phrase + '"' + (consumerEmail ? "" : " contact"),
     exact_match: true,
     max_results: 8,
     ...(emailDomain ? { include_domains: [emailDomain] } : { exclude_domains: searchableDomains }),
     include_raw_content: "markdown"
   });
+  if (consumerEmail) return personalPageProfiles(initial, email, phone);
   const contact = contactPage(initial, emailDomain, email, phone);
-  if (!contact) return [];
+  if (!contact) return personalPageProfiles(initial, email, phone);
 
   const domain = organizationDomain(contact.page.hostname);
   const pages = [{ page: contact.page, links: publishedLinks(contact.markdown, contact.page) }];
@@ -398,7 +479,11 @@ async function discover(request, env) {
   if (phone && !PHONE.test(phone)) return json({ error: "Use an international phone number beginning with +." }, 400);
 
   const jobs = [];
-  if (email) jobs.push(["GitHub", checkGitHub(email)], ["Gravatar", checkGravatar(email)]);
+  if (email) jobs.push(
+    ["GitHub", checkGitHub(email)],
+    ["Gravatar", checkGravatar(email)],
+    ["GitHub public commits", checkGitHubCommits(email)]
+  );
   if (env.TAVILY_API_KEY) {
     jobs.push(
       ["Public web index", checkSearch(email, phone, env.TAVILY_API_KEY)],
@@ -420,7 +505,10 @@ async function discover(request, env) {
   for (const check of checks) {
     for (const match of check.matches) {
       const key = match.platform + "|" + match.url.toLowerCase().replace("://www.", "://").replace("://twitter.com/", "://x.com/");
-      if (!matches.has(key) || (match.sourceUrl && !matches.get(key).sourceUrl)) matches.set(key, match);
+      const previous = matches.get(key);
+      if (!previous || (match.sourceUrl && !previous.sourceUrl && !previous.evidence.startsWith("Public GitHub profile"))) {
+        matches.set(key, match);
+      }
     }
   }
   return json({

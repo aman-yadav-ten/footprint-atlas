@@ -22,7 +22,7 @@ function feedback(message, error = false) {
 
 function describeSources({ webSearch } = {}) {
   sources.textContent = webSearch
-    ? "GitHub and Gravatar check email matches. Tavily looks for public mentions and organization websites for either identifier."
+    ? "GitHub and Gravatar check email matches. Tavily checks public pages that mention the email address or phone number."
     : "Email checks GitHub and Gravatar. You can open a Google search for any supported platform using either field.";
 }
 
@@ -100,9 +100,10 @@ function profileRow(match) {
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.setAttribute("aria-label", "Open " + (match.label || match.platform) + " profile");
-  if (match.sourceUrl && match.contactUrl) {
+  if (match.sourceUrl) {
     const sources = node("div", undefined, "profile-sources");
     for (const [value, label] of [[match.contactUrl, "Contact source"], [match.sourceUrl, "Profile source"]]) {
+      if (!value) continue;
       let source;
       try {
         source = new URL(value);
@@ -184,8 +185,11 @@ function showResults(data, email, phone) {
     checks.append(node("li", source + " · " + (states[state] || "Unavailable")));
   }
   results.replaceChildren(node("h2", heading), checks, ...profiles);
-  if (data.matches.some(match => match.evidence.startsWith("Indexed"))) {
-    results.append(node("p", "An indexed mention is a lead to review. It does not verify who owns the profile.", "source-note"));
+  if (count === 0 && checked) {
+    results.append(node("p", "A match needs public evidence that connects the email or phone number to a profile.", "source-note"));
+  }
+  if (data.matches.some(match => /^(?:Indexed|Public page|Public GitHub commit)/.test(match.evidence))) {
+    results.append(node("p", "Public mentions and commit metadata are leads. Review the source before assuming account ownership.", "source-note"));
   }
   if (data.webSearchPlatforms?.length) {
     results.append(webSearchLinks(data.webSearchPlatforms, email, phone));
