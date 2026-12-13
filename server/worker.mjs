@@ -7,8 +7,8 @@ const profileRoutes = [
   ["Facebook", ["facebook.com"], /^\/(?:[\w.]+|people\/[^/]+\/\d+)\/?$/i, ["groups", "events", "watch", "share", "login", "marketplace", "reel", "home.php"]],
   ["X (Twitter)", ["x.com", "twitter.com"], /^\/\w{1,15}\/?$/i, ["home", "explore", "search", "settings", "notifications", "messages", "login", "intent", "i"]],
   ["TikTok", ["tiktok.com"], /^\/@[\w.]+\/?$/],
-  ["Snapchat", ["snapchat.com"], /^\/add\/[\w.-]+\/?$/],
-  ["LinkedIn", ["linkedin.com"], /^\/in\/[\w%-]+\/?$/i],
+  ["Snapchat", ["snapchat.com"], /^\/(?:add\/|@|%40)[\w.-]+\/?$/i],
+  ["LinkedIn", ["linkedin.com"], /^\/(?:in|company|school)\/[\w%-]+(?:\/about)?\/?$/i],
   ["Crunchbase", ["crunchbase.com"], /^\/person\/[\w-]+\/?$/i],
   ["AngelList / Wellfound", ["wellfound.com", "angellist.com", "angel.co"], /^\/(?:u|p)\/[\w-]+\/?$/i],
   ["About.me", ["about.me"], /^\/[\w.-]+\/?$/i, ["about", "features", "login", "signup", "discover"]],
@@ -44,6 +44,7 @@ function publicProfile(value) {
       else url.search = "";
       url.hash = "";
       url.pathname = url.pathname.replace(/\/$/, "");
+      if (platform === "LinkedIn") url.pathname = url.pathname.replace(/\/about$/i, "");
       return { platform, url: url.href };
     }
   } catch {
@@ -133,7 +134,7 @@ async function checkGravatar(email) {
   return { source: "Gravatar", matches, state: "checked" };
 }
 
-function containsContact(text, email, phone) {
+function containsContact(text, email, phone, allowNationalNumber = false) {
   if (typeof text !== "string") return false;
   if (email) {
     const addresses = text.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi) || [];
@@ -141,35 +142,43 @@ function containsContact(text, email, phone) {
   }
   if (phone) {
     const numbers = text.match(/(?<!\d)\+?\d(?:[ .()\u00a0-]*\d){7,14}(?!\d)/g) || [];
-    return numbers.some(number => number.replace(/\D/g, "") === phone.slice(1));
+    const full = phone.slice(1);
+    const local = allowNationalNumber && /^1\d{10}$/.test(full) ? full.slice(1) : "";
+    return numbers.some(number => {
+      const digits = number.replace(/\D/g, "");
+      return digits === full || (local && digits === local);
+    });
   }
   return false;
+}
+
+async function searchTavily(token, options) {
+  const data = await upstream("https://api.tavily.com/search", {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer " + token,
+      "Content-Type": "application/json",
+      "Accept": "application/json"
+    },
+    body: JSON.stringify({ search_depth: "basic", auto_parameters: false, ...options })
+  });
+  if (!Array.isArray(data?.results)) throw new Error("Unexpected search response");
+  return data.results;
 }
 
 async function checkSearch(email, phone, token) {
   const contacts = [email, phone].filter(Boolean);
   const searches = await Promise.allSettled(contacts.map(async contact => {
-    const data = await upstream("https://api.tavily.com/search", {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + token,
-        "Content-Type": "application/json",
-        "Accept": "application/json"
-      },
-      body: JSON.stringify({
-        query: '"' + contact + '"',
-        exact_match: true,
-        search_depth: "basic",
-        auto_parameters: false,
-        max_results: 20,
-        include_domains: searchableDomains
-      })
+    const entries = await searchTavily(token, {
+      query: '"' + contact + '"',
+      exact_match: true,
+      max_results: 20,
+      include_domains: searchableDomains
     });
-    if (!Array.isArray(data?.results)) throw new Error("Unexpected search response");
 
     const isEmail = contact === email;
     const matches = [];
-    for (const item of data.results) {
+    for (const item of entries) {
       const profile = publicProfile(item?.url);
       const texts = [item?.title, item?.content];
       if (profile && texts.some(text => containsContact(text, isEmail ? contact : "", isEmail ? "" : contact))) {
@@ -181,6 +190,191 @@ async function checkSearch(email, phone, token) {
   const matches = searches.flatMap(search => search.status === "fulfilled" ? search.value : []);
   const completed = searches.filter(search => search.status === "fulfilled").length;
   return { source: "Public web index", matches, state: completed === searches.length ? "checked" : completed ? "partial" : "unavailable" };
+}
+
+const websiteSource = "Organization website links";
+
+function websiteUrl(value, base) {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  try {
+    const url = new URL(value.replaceAll("&amp;", "&"), base);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+    if (!/^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(url.hostname)) return null;
+    url.hash = "";
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function organizationDomain(hostname) {
+  const labels = hostname.split(".");
+  const countrySuffix = labels.at(-1).length === 2 && /^(?:ac|co|com|edu|gov|net|org)$/.test(labels.at(-2));
+  return labels.slice(countrySuffix ? -3 : -2).join(".");
+}
+
+function onDomain(hostname, domain) {
+  return hostname === domain || hostname.endsWith("." + domain);
+}
+
+function contactPage(entries, domain, email, phone) {
+  const candidates = [];
+  for (const item of entries) {
+    const page = websiteUrl(item?.url);
+    if (!page || searchableDomains.some(host => onDomain(page.hostname, host))) continue;
+    if (domain && !onDomain(page.hostname, domain)) continue;
+    const officialDomain = /\.(gov|mil)$/.test(page.hostname);
+    const contactPath = /\/(?:contact(?:-us)?|about(?:-us)?|headquarters|help)(?:[/-]|$)/i.test(page.pathname);
+    if (!domain && !officialDomain && !contactPath) continue;
+    const excerpt = [item?.title, item?.content, item?.raw_content].filter(Boolean).join(" ").slice(0, 600000);
+    if (!containsContact(excerpt, email, phone, officialDomain || contactPath)) continue;
+    candidates.push({ page, markdown: item.raw_content || "", rank: (officialDomain ? 2 : 0) + (contactPath ? 1 : 0) });
+  }
+  return candidates.sort((a, b) => b.rank - a.rank)[0];
+}
+
+function publishedLinks(content, page) {
+  const text = content.slice(0, 750000);
+  const links = new Map();
+  const add = href => {
+    const url = websiteUrl(href, page);
+    if (url) links.set(url.href, url);
+  };
+  for (const a of text.matchAll(/<a\b[^>]*?\s+href\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
+    add(a[1] || a[2] || a[3]);
+  }
+  for (const a of text.matchAll(/\]\(<?([^<>\s)]+)>?(?:\s+"[^"]*")?\)/g)) {
+    add(a[1]);
+  }
+  return [...links.values()];
+}
+
+async function readGovernmentPage(url, domain) {
+  if (!/\.(gov|mil)$/.test(domain) || !onDomain(url.hostname, domain)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2800);
+  try {
+    let page = url;
+    for (let redirects = 0; redirects < 2; redirects++) {
+      const response = await fetch(page.href, {
+        headers: { Accept: "text/html" },
+        redirect: "manual",
+        signal: controller.signal
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        await response.body?.cancel();
+        page = websiteUrl(response.headers.get("Location"), page);
+        if (!page || !onDomain(page.hostname, domain)) return null;
+        continue;
+      }
+      if (!response.ok || !response.headers.get("content-type")?.includes("text/html") || !response.body) {
+        await response.body?.cancel();
+        return null;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let html = "";
+      for (let size = 0; size < 750000;) {
+        const item = await reader.read();
+        if (item.done) break;
+        size += item.value.length;
+        html += decoder.decode(item.value, { stream: true });
+      }
+      void reader.cancel().catch(() => {});
+      return { page, links: publishedLinks(html, page) };
+    }
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  return null;
+}
+
+function websiteProfiles(pages, domain, contact) {
+  const brand = domain.split(".")[0].replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const results = new Map();
+  for (const { page, links } of pages) {
+    for (const link of links) {
+      const profile = publicProfile(link.href);
+      if (!profile || (profile.platform === "LinkedIn" && /^\/in\//i.test(link.pathname))) continue;
+      const handle = new URL(profile.url).pathname.split("/").filter(Boolean).at(-1) || "";
+      const slug = handle.replace(/^@|^%40/i, "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+      const rank = slug === brand ? 3 : slug.startsWith(brand) ? 2 : 0;
+      const isDirectory = /social[-_]?media|follow[-_]?us|connect/i.test(page.pathname);
+      if (isDirectory && !rank) continue;
+      if ((results.get(profile.platform)?.rank ?? -1) >= rank) continue;
+      results.set(profile.platform, {
+        rank,
+        match: {
+          ...profileMatch(profile, handle.replace(/^%40/i, "@"), "Linked from the organization website"),
+          sourceUrl: page.href,
+          contactUrl: contact.href
+        }
+      });
+    }
+  }
+  return [...results.values()].map(result => result.match);
+}
+
+async function websiteLinksForContact(email, phone, token) {
+  const emailDomain = email && organizationDomain(email.split("@").at(-1));
+  if (emailDomain && /^(?:gmail|googlemail|outlook|hotmail|live|yahoo|icloud|aol|proton|protonmail|gmx|mail|yandex|qq|zoho|fastmail)\./i.test(emailDomain)) return [];
+  const domestic = /^\+1(\d{3})(\d{3})(\d{4})$/.exec(phone);
+  const phrase = email || (domestic ? domestic.slice(1).join("-") : phone);
+  const initial = await searchTavily(token, {
+    query: '"' + phrase + '" contact',
+    exact_match: true,
+    max_results: 8,
+    ...(emailDomain ? { include_domains: [emailDomain] } : { exclude_domains: searchableDomains }),
+    include_raw_content: "markdown"
+  });
+  const contact = contactPage(initial, emailDomain, email, phone);
+  if (!contact) return [];
+
+  const domain = organizationDomain(contact.page.hostname);
+  const pages = [{ page: contact.page, links: publishedLinks(contact.markdown, contact.page) }];
+  const liveContact = await readGovernmentPage(contact.page, domain);
+  if (liveContact) pages.push(liveContact);
+  const directories = pages.flatMap(page => page.links).filter(link =>
+    onDomain(link.hostname, domain) && /\/(?:social[-_]?media|follow[-_]?us|connect)(?:\/|$)/i.test(link.pathname)
+  );
+  for (const directory of [...new Map(directories.map(url => [url.href, url])).values()].slice(0, 1)) {
+    const liveDirectory = await readGovernmentPage(directory, domain);
+    if (liveDirectory) pages.push(liveDirectory);
+  }
+
+  if (pages.length < 3 || !/\.(gov|mil)$/.test(domain)) {
+    try {
+      const directories = await searchTavily(token, {
+        query: "official social media accounts and profile links",
+        include_domains: [domain],
+        max_results: 3,
+        include_raw_content: "markdown"
+      });
+      for (const item of directories) {
+        const page = websiteUrl(item?.url);
+        if (page && onDomain(page.hostname, domain) && typeof item.raw_content === "string") {
+          pages.push({ page, links: publishedLinks(item.raw_content, page) });
+        }
+      }
+    } catch {
+      // A contact page can still provide useful links when its directory is unavailable.
+    }
+  }
+
+  return websiteProfiles(pages, domain, contact.page);
+}
+
+async function checkWebsiteLinks(email, phone, token) {
+  const contacts = [email && [email, ""], phone && ["", phone]].filter(Boolean);
+  const searches = await Promise.allSettled(contacts.map(([email, phone]) => websiteLinksForContact(email, phone, token)));
+  const completed = searches.filter(result => result.status === "fulfilled").length;
+  return {
+    source: websiteSource,
+    matches: searches.flatMap(result => result.status === "fulfilled" ? result.value : []),
+    state: completed === searches.length ? "checked" : completed ? "partial" : "unavailable"
+  };
 }
 
 async function discover(request, env) {
@@ -206,7 +400,10 @@ async function discover(request, env) {
   const jobs = [];
   if (email) jobs.push(["GitHub", checkGitHub(email)], ["Gravatar", checkGravatar(email)]);
   if (env.TAVILY_API_KEY) {
-    jobs.push(["Public web index", checkSearch(email, phone, env.TAVILY_API_KEY)]);
+    jobs.push(
+      ["Public web index", checkSearch(email, phone, env.TAVILY_API_KEY)],
+      [websiteSource, checkWebsiteLinks(email, phone, env.TAVILY_API_KEY)]
+    );
   }
   const checks = await Promise.all(jobs.map(async ([source, promise]) => {
     try {
@@ -222,8 +419,8 @@ async function discover(request, env) {
   const matches = new Map();
   for (const check of checks) {
     for (const match of check.matches) {
-      const key = match.platform + "|" + match.url.replace("://www.", "://");
-      if (!matches.has(key)) matches.set(key, match);
+      const key = match.platform + "|" + match.url.toLowerCase().replace("://www.", "://").replace("://twitter.com/", "://x.com/");
+      if (!matches.has(key) || (match.sourceUrl && !matches.get(key).sourceUrl)) matches.set(key, match);
     }
   }
   return json({

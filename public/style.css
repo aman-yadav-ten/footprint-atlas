@@ -60,3 +60,5 @@ input::placeholder { color: #97a2c4; }
 .web-search-link { display: inline-flex; align-items: center; min-height: 42px; padding: 7px 12px; color: var(--accent); border: 1px solid #485372; border-radius: 9px; text-underline-offset: 3px; }
 .web-search-link:hover { background: #25213d; }
 @media (max-width: 450px) { .web-search-controls > div { width: 100%; } }
+.profile-sources { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.profile-sources a { color: var(--muted); }

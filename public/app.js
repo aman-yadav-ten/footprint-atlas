@@ -22,7 +22,7 @@ function feedback(message, error = false) {
 
 function describeSources({ webSearch } = {}) {
   sources.textContent = webSearch
-    ? "GitHub and Gravatar check email matches. Tavily searches publicly indexed pages for either identifier."
+    ? "GitHub and Gravatar check email matches. Tavily looks for public mentions and organization websites for either identifier."
     : "Email checks GitHub and Gravatar. You can open a Google search for any supported platform using either field.";
 }
 
@@ -100,6 +100,24 @@ function profileRow(match) {
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.setAttribute("aria-label", "Open " + (match.label || match.platform) + " profile");
+  if (match.sourceUrl && match.contactUrl) {
+    const sources = node("div", undefined, "profile-sources");
+    for (const [value, label] of [[match.contactUrl, "Contact source"], [match.sourceUrl, "Profile source"]]) {
+      let source;
+      try {
+        source = new URL(value);
+      } catch {
+        continue;
+      }
+      if (source.protocol !== "https:" || source.username || source.password) continue;
+      const evidenceLink = node("a", label);
+      evidenceLink.href = source.href;
+      evidenceLink.target = "_blank";
+      evidenceLink.rel = "noopener noreferrer";
+      sources.append(evidenceLink);
+    }
+    detail.append(sources);
+  }
   profile.append(detail, link);
   return profile;
 }
