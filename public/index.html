@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Search for public profiles by email address or international phone number.">
+  <title>Footprint Atlas — Public profile search</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap brand"><span class="mark" aria-hidden="true"></span>Footprint Atlas</div>
+  </header>
+  <main class="wrap">
+    <div class="hero">
+      <div>
+        <h1>Find public profiles</h1>
+        <p>Search for profiles associated with an email address, phone number, or both.</p>
+      </div>
+      <div class="map" aria-hidden="true"></div>
+    </div>
+    <section class="card" aria-label="Public profile search">
+      <form id="discovery-form">
+        <div class="fields">
+          <div>
+            <label for="email">Email address</label>
+            <input id="email" type="email" placeholder="you@example.com" autocomplete="off" maxlength="254">
+          </div>
+          <div>
+            <label for="phone">Phone with country code</label>
+            <input id="phone" type="tel" placeholder="+91 98765 43210" autocomplete="off" maxlength="32">
+          </div>
+        </div>
+        <button class="primary" id="discover-button">Search public profiles</button>
+      </form>
+      <p id="discovery-sources" class="source-note"></p>
+      <p id="discovery-status" class="feedback" role="status"></p>
+    </section>
+    <section id="discovery-results" class="card results" aria-live="polite" hidden></section>
+  </main>
+</body>
+</html>

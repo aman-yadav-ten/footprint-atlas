@@ -1,2 +1,12 @@
-# footprint-atlas
-Search for public profiles using an email address or phone number.
+# Footprint Atlas
+
+Search for public profiles by email address, international phone number, or both.
+
+Run `npm run dev` with Node.js 20 or later and open `http://127.0.0.1:8741`. No packages need to be installed. `npm run build` generates the Sites Worker in `dist/server/index.js`.
+
+## Search coverage
+
+- Email automatically checks GitHub's public email index and Gravatar. GitHub results must match the public email on the profile. Gravatar receives the SHA-256 hash of the address and can return verified profile links.
+- Configure `BRAVE_SEARCH_API_KEY` as a Sites runtime secret to enable automatic phone lookup and broader email coverage. For local development, set the same server environment variable before starting the preview. Keep the credential out of Git and browser code.
+- Public web search targets Instagram, Spotify, Facebook, X, TikTok, Snapchat, LinkedIn, Crunchbase, Wellfound, About.me, GitHub, GitLab, Stack Overflow, Hugging Face, Reddit, Quora, Medium, Discord, Gravatar, YouTube, Pinterest, Behance, and Dribbble. The app only displays a profile from this search when the indexed text contains the exact email or international phone digits. The index may omit profiles and an indexed mention does not establish ownership.
+- Contact inputs are sent to the Site in a POST body and forwarded to the relevant lookup providers. The application does not persist contact inputs or results.
