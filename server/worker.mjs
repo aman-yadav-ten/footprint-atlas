@@ -61,14 +61,29 @@ function json(data, status = 200) {
 }
 
 async function upstream(url, options = {}) {
-  const response = await fetch(url, {
-    ...options,
-    redirect: "error",
-    signal: AbortSignal.timeout(6500)
-  });
-  if (response.status === 404 && options.method !== "POST") return null;
-  if (!response.ok) throw new Error(response.status === 429 ? "Rate limited" : "Unavailable");
-  return response.json();
+  const host = new URL(url).hostname;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6500);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      redirect: "manual",
+      signal: controller.signal
+    });
+    if (response.status === 404 && options.method !== "POST") return null;
+    if (!response.ok) {
+      console.warn("Public lookup provider returned an error", host, response.status);
+      throw new Error(response.status === 429 ? "Rate limited" : "Unavailable");
+    }
+    return await response.json();
+  } catch (error) {
+    if (error.name !== "Error") {
+      console.warn("Public lookup provider request failed", host, controller.signal.aborted ? "timeout" : error.name);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function checkGitHub(email) {
