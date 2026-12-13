@@ -165,9 +165,9 @@ async function searchTavily(token, options) {
 function indexMatches(entries, email, phone, platform) {
   const matches = new Map();
   for (const item of entries) {
-    const source = websiteUrl(item?.url);
-    const profile = publicProfile(source?.href);
+    const profile = publicProfile(item?.url);
     if (!profile || (platform && profile.platform !== platform)) continue;
+    const source = websiteUrl(item.url) || websiteUrl(item.url.replace(/^http:/i, "https:"));
 
     const texts = [item?.title, item?.content, item?.raw_content?.slice?.(0, 250000)];
     const hostname = new URL(profile.url).hostname;
@@ -283,7 +283,8 @@ function publishedLinks(content, page) {
   const text = content.slice(0, 750000);
   const links = new Map();
   const add = href => {
-    const url = websiteUrl(href, page);
+    const legacyProfile = href.startsWith("http:") && publicProfile(href);
+    const url = websiteUrl(href, page) || (legacyProfile && new URL(legacyProfile.url));
     if (url) links.set(url.href, url);
   };
   for (const a of text.matchAll(/<a\b[^>]*?\s+href\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {

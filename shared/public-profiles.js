@@ -33,13 +33,15 @@ function publicProfile(value) {
   if (typeof value !== "string" || value.length > 2048) return null;
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
+    if (!["https:", "http:"].includes(url.protocol) || url.port || url.username || url.password) return null;
     const host = url.hostname;
     for (const [platform, domains, pattern, blocked = []] of profileRoutes) {
       if (!domains.some(domain => host === domain || host.endsWith("." + domain))) continue;
       const segment = url.pathname.split("/")[1].toLowerCase();
       const facebookId = platform === "Facebook" && segment === "profile.php" && /^\d+$/.test(url.searchParams.get("id") || "");
-      if (!pattern.test(url.pathname) || blocked.includes(segment) || (segment === "profile.php" && !facebookId)) return null;
+      if (!pattern.test(url.pathname) || blocked.includes(segment) ||
+          (platform === "Facebook" && segment.endsWith(".php") && !facebookId)) return null;
+      url.protocol = "https:";
       if (facebookId) url.search = "?id=" + url.searchParams.get("id");
       else url.search = "";
       url.hash = "";
